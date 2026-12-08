@@ -1,20 +1,18 @@
+# Benchmark copy of 0xMiden/web-sdk's test.yml at 3fc3f1e354c9009fdc1362a7bfee6f3024ed03d6.
+# Only the runner and the test step change. It keeps the jobs behind the
+# integration tests and the Node.js web client tests, runs them on
+# coldtea-boba, and replaces each Playwright command with the Boba step.
+# WarpBuilds/rust-cache becomes Swatinem/rust-cache, saving on this branch.
 name: Test
 permissions:
   contents: read
 on:
-  push:
-    branches: [main, next]
-  pull_request:
-  workflow_call:
+  workflow_dispatch:
     inputs:
-      release:
-        description: Run the release qualification jobs
-        default: false
+      turbo:
+        description: Run the suite on Boba Turbo (false runs Boba Standard)
         type: boolean
-
-concurrency:
-  group: "${{ github.workflow }} @ ${{ inputs.release && github.run_id || github.event.pull_request.head.label || github.head_ref || github.ref }}"
-  cancel-in-progress: true
+        default: false
 
 env:
   NODE_OPTIONS: --use-openssl-ca
@@ -32,26 +30,26 @@ env:
   # placeholder. A node that does not know it ignores the variable.
   MIDEN_NODE_BATCH_BUILDER_WALLET_ACCOUNT_ID: "0xcc0000000000dd010000ee000000ff"
 
+
 jobs:
-  # Pre-flight: detect whether any non-docs files changed. See build.yml's
-  # `changes` job for the full rationale — short version: triggering this
-  # workflow on every push/PR (rather than gating with top-level `paths-ignore`)
-  # ensures required checks always report a state, so docs-only PRs aren't
-  # blocked by checks that never run.
-  changes:
-    name: Detect relevant changes
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      # A `Client PR:` / `Protocol PR:` marker forces both: the inject actions
-      # rewrite Cargo.toml and Cargo.lock at runtime (Cargo.lock is in
-      # `release_wasm`) without touching a tracked file, so the filter alone
-      # reads an empty or docs-only marker PR as "nothing changed".
-      non_docs: ${{ inputs.release && 'true' || steps.linked.outputs.found == 'true' && 'true' || steps.filter.outputs.non_docs }}
-      release_wasm: ${{ steps.linked.outputs.found == 'true' && 'true' || steps.filter.outputs.release_wasm }}
-      vite_compatibility: ${{ steps.filter.outputs.vite_compatibility }}
+  build-web-client-dist-folder:
+    # Ordinary CI uses the `release-fast` cargo profile (LTO off, codegen-units=16) and
+    # skips wasm-opt — both via the MIDEN_FAST_BUILD env var. The shipped
+    # artifact is built with the canonical full-optimization `release`
+    # profile in Release E2E and in the separate `verify-release-build` job.
+    # sccache + WarpBuilds/rust-cache layer together: rust-cache gives a
+    # warm target/ directory, sccache gives finer per-crate caching that
+    # survives even when target/ is partially invalidated.
+    name: Build Web Client
+    runs-on: coldtea-boba
+    env:
+      # Tell sccache-action to use the GitHub Actions cache backend. The
+      # action sets RUSTC_WRAPPER=sccache as a step output on success — we
+      # deliberately do NOT set it at job level, so that if sccache-action
+      # fails (e.g. transient GHA cache backend outage), RUSTC_WRAPPER
+      # stays unset and rustc runs directly. Beats killing the whole build
+      # for a cache-only optimization.
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - &update-ca-certificates
         name: Update CA certificates
@@ -64,74 +62,6 @@ jobs:
           ubuntu_version="$(awk -F= '$1 == "VERSION_ID" {gsub(/"/, "", $2); print $2}' /etc/os-release)"
           dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" \
             ge "20260816ubuntu0.${ubuntu_version}.1"
-      - uses: actions/checkout@v6
-      - name: Verify release source
-        if: inputs.release
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          echo "SDK candidate: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-      - if: ${{ !inputs.release }}
-        uses: ./.github/actions/detect-linked-pr-markers
-        id: linked
-      - if: ${{ !inputs.release }}
-        uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          filters: |
-            non_docs:
-              - '!**/*.md'
-              - '!**/*.txt'
-              - '!docs/**'
-            vite_compatibility:
-              - '.github/workflows/test.yml'
-              - 'package.json'
-              - 'pnpm-lock.yaml'
-              - 'pnpm-workspace.yaml'
-              - 'packages/vite-plugin/**'
-            # Every in-repo manifest that can change the shipped WASM is
-            # listed alongside Cargo.lock, including js-export-macro, which
-            # is host-compiled but expands into the WASM. A feature-only edit
-            # changes what gets compiled without moving the lockfile, so
-            # Cargo.lock alone does not catch it.
-            release_wasm:
-              - '.github/workflows/publish-web-sdk.yml'
-              - '.github/workflows/test.yml'
-              - 'Cargo.lock'
-              - 'Cargo.toml'
-              - 'crates/idxdb-store/Cargo.toml'
-              - 'crates/js-export-macro/Cargo.toml'
-              - 'crates/web-client/Cargo.toml'
-              - 'crates/web-client/rollup.config.js'
-              - 'crates/web-client/scripts/wasm-opt-with-masp-strip.sh'
-              - 'crates/web-client/scripts/verify-release-mt.mjs'
-              - 'patches/**'
-              - 'rust-toolchain.toml'
-              - 'scripts/install-binaryen.sh'
-              - 'scripts/verify-wasm-size.sh'
-              - 'tools/strip-masp-debug/**'
-
-  build-web-client-dist-folder:
-    # Ordinary CI uses the `release-fast` cargo profile (LTO off, codegen-units=16) and
-    # skips wasm-opt — both via the MIDEN_FAST_BUILD env var. The shipped
-    # artifact is built with the canonical full-optimization `release`
-    # profile in Release E2E and in the separate `verify-release-build` job.
-    # sccache + WarpBuilds/rust-cache layer together: rust-cache gives a
-    # warm target/ directory, sccache gives finer per-crate caching that
-    # survives even when target/ is partially invalidated.
-    name: Build Web Client
-    needs: [changes]
-    if: needs.changes.outputs.non_docs == 'true'
-    runs-on: warp-ubuntu-latest-x64-8x
-    env:
-      # Tell sccache-action to use the GitHub Actions cache backend. The
-      # action sets RUSTC_WRAPPER=sccache as a step output on success — we
-      # deliberately do NOT set it at job level, so that if sccache-action
-      # fails (e.g. transient GHA cache backend outage), RUSTC_WRAPPER
-      # stays unset and rustc runs directly. Beats killing the whole build
-      # for a cache-only optimization.
-      SCCACHE_GHA_ENABLED: "true"
-    steps:
-      - *update-ca-certificates
       - uses: actions/checkout@v6
       # Auto-patch miden-client dep against any "Client PR: #N" marker in
       # the PR description. Sticky comment is owned by build.yml's
@@ -205,7 +135,7 @@ jobs:
         run: ./scripts/install-binaryen.sh
 
       - name: Add Rust Cache
-        uses: WarpBuilds/rust-cache@9d0cc3090d9c87de74ea67617b246e978735b1a1 # v2.9.1
+        uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ inputs.release && 'rust-wasm-release' || 'rust-wasm' }}
           prefix-key: ${{ env.RUST_CACHE_KEY }}
@@ -215,7 +145,7 @@ jobs:
           # the integration branch where most pre-release churn happens —
           # both worth caching independently so PRs against either don't
           # cold-build.
-          save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next') }}
+          save-if: ${{ github.ref == 'refs/heads/boba' }}
 
       - name: Install pnpm
         uses: pnpm/action-setup@v3
@@ -292,708 +222,9 @@ jobs:
         if: always()
         run: sccache --show-stats || true
 
-  # Verifies the canonical (full-optimization) release build of the WASM
-  # artifact. Runs on every push to main/next and on PRs that change the
-  # release-WASM toolchain, keeping ordinary PR CI fast while testing build
-  # plumbing before it can merge.
-  verify-release-build:
-    name: Verify release WASM build
-    runs-on: warp-ubuntu-latest-x64-8x
-    needs: [changes]
-    if: ${{ !inputs.release && (
-        (github.event_name == 'push' && needs.changes.outputs.non_docs == 'true') ||
-        (github.event_name == 'pull_request' && needs.changes.outputs.release_wasm == 'true')
-      ) }}
-    env:
-      # Tell sccache-action to use the GitHub Actions cache backend. The
-      # action sets RUSTC_WRAPPER=sccache as a step output on success — we
-      # deliberately do NOT set it at job level, so that if sccache-action
-      # fails (e.g. transient GHA cache backend outage), RUSTC_WRAPPER
-      # stays unset and rustc runs directly. Beats killing the whole build
-      # for a cache-only optimization.
-      SCCACHE_GHA_ENABLED: "true"
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      # Auto-patch miden-client dep against any "Client PR: #N" marker in
-      # the PR description. Sticky comment is owned by build.yml's
-      # build-wasm job (single comment per PR run); we don't post here.
-      - name: Inject linked miden-client PR
-        if: ${{ !inputs.release }}
-        uses: ./.github/actions/inject-linked-client-pr
-      # And any "Protocol PR: #N" marker. The protocol crates reach this
-      # workspace transitively through miden-client, so they're pinned with a
-      # workspace-wide [patch.crates-io] block rather than a dep rewrite —
-      # which also redirects what the git-pinned miden-client compiles against.
-      - name: Inject linked protocol PR
-        if: ${{ !inputs.release }}
-        uses: ./.github/actions/inject-linked-protocol-pr
-      - name: Cleanup large tools for build space
-        uses: ./.github/actions/cleanup-runner
-      - name: Install Rust (needed for WASM build)
-        run: |
-          rustup update --no-self-update
-          rustup target add wasm32-unknown-unknown
-          # Also install stable wasm32 std so the ST rollup build can
-          # use stable Rust (set via RUSTUP_TOOLCHAIN=stable in
-          # crates/web-client/rollup.config.js when MIDEN_BUILD_VARIANT=st).
-          # MT keeps the project-pinned nightly from rust-toolchain.toml.
-          rustup install stable --no-self-update
-          rustup target add wasm32-unknown-unknown --toolchain stable
-      # GitHub blocked the legacy ACTIONS_CACHE_URL endpoint that
-      # mozilla-actions/sccache-action used by default. The new GHA cache
-      # service requires ACTIONS_RESULTS_URL + ACTIONS_RUNTIME_TOKEN, which
-      # are set in the runner's process env but NOT exported to subsequent
-      # steps unless we forward them ourselves. See sccache docs:
-      # https://github.com/mozilla/sccache/blob/main/docs/GHA.md
-      - name: Configure sccache cache backend (v2)
-        uses: actions/github-script@v7
-        with:
-          script: |
-            core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
-      - name: Run sccache
-        uses: mozilla-actions/sccache-action@v0.0.10
-        # Tolerate transient GHA cache backend failures (HTML 503 etc).
-        # The probe step below validates sccache works before exposing
-        # it as RUSTC_WRAPPER.
-        continue-on-error: true
-        id: sccache-install
-
-      - name: Probe sccache and enable wrapper if healthy
-        if: steps.sccache-install.outcome == 'success' && env.SCCACHE_PATH != ''
-        shell: bash
-        run: |
-          # The mozilla-actions/sccache-action sets SCCACHE_PATH but does
-          # NOT set RUSTC_WRAPPER. Probe by starting the sccache server,
-          # which validates GHA cache backend connectivity. Only then
-          # expose RUSTC_WRAPPER so cargo uses sccache as a compile cache.
-          # Capture stderr so we can see WHY a probe failed.
-          probe_out=$("$SCCACHE_PATH" --start-server 2>&1) && rc=0 || rc=$?
-          echo "$probe_out"
-          if [ $rc -eq 0 ]; then
-            echo "RUSTC_WRAPPER=$SCCACHE_PATH" >> "$GITHUB_ENV"
-            echo "sccache enabled as RUSTC_WRAPPER ($SCCACHE_PATH)"
-          else
-            echo "sccache --start-server failed (rc=$rc); running without wrapper"
-          fi
-      - name: Install binaryen (wasm-opt)
-        # Keep release verification byte-for-byte aligned with publishing.
-        run: ./scripts/install-binaryen.sh
-      - name: Add Rust Cache
-        uses: WarpBuilds/rust-cache@9d0cc3090d9c87de74ea67617b246e978735b1a1 # v2.9.1
-        with:
-          shared-key: rust-wasm-release
-          prefix-key: ${{ env.RUST_CACHE_KEY }}
-          # Save the rust-cache on push to either long-lived branch so PR
-          # restores hit warm caches regardless of base. main is the default
-          # branch (cache visible to all PRs via GHA fallback) and next is
-          # the integration branch where most pre-release churn happens —
-          # both worth caching independently so PRs against either don't
-          # cold-build.
-          save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next') }}
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: 'pnpm'
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-      - name: Build project (full release profile)
-        run: pnpm --filter @miden-sdk/miden-sdk run build
-      - name: Verify release WASM sizes
-        run: ./scripts/verify-wasm-size.sh
-      - name: Install Chromium for the MT smoke test
-        run: pnpm --filter @miden-sdk/miden-sdk run test:install:ci
-      - name: Smoke-test the optimized MT artifact
-        run: pnpm --filter @miden-sdk/miden-sdk exec node scripts/verify-release-mt.mjs
-      - name: Show sccache stats
-        if: always()
-        run: sccache --show-stats || true
-
-  # Moved from lint.yml so it can `needs: build-web-client-dist-folder`
-  # and reuse the dist artifact (the previous job in lint.yml downloaded
-  # an artifact uploaded by the now-removed wasm-bindgen-types job over
-  # there).
-  react-sdk-lint:
-    name: React SDK lint and typecheck
-    runs-on: ubuntu-24.04
-    needs: [changes, build-web-client-dist-folder]
-    if: ${{ !inputs.release && needs.changes.outputs.non_docs == 'true' }}
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Fetch web client dist
-        uses: actions/download-artifact@v4
-        with:
-          name: web-client-artifacts
-          path: ./crates/web-client/dist
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: 'pnpm'
-      - name: Check React SDK version sync
-        run: |
-          node --test scripts/check-react-sdk-sync.test.cjs
-          node scripts/check-react-sdk-sync.js
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-      - name: Run lint
-        run: make react-sdk-lint
-      - name: Run typecheck
-        run: pnpm --filter @miden-sdk/react run typecheck
-
-  # Reuses the WASM dist artifact from build-web-client-dist-folder. The
-  # standalone wasm-bindgen-types job in lint.yml used to do a full WASM
-  # rebuild here (~10 min) just to run the type-check scripts. The check
-  # scripts themselves are < 30 s once the dist is downloaded.
-  wasm-bindgen-types:
-    name: Wasm bindgen types
-    runs-on: ubuntu-24.04
-    needs: [changes, build-web-client-dist-folder]
-    if: ${{ !inputs.release && needs.changes.outputs.non_docs == 'true' }}
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Fetch web client dist
-        uses: actions/download-artifact@v4
-        with:
-          name: web-client-artifacts
-          path: ./crates/web-client/dist
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: 'pnpm'
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-      - name: Check bindgen type coverage
-        run: pnpm --filter @miden-sdk/miden-sdk run check:wasm-types
-      - name: Check asset type imports on every entry point
-        run: pnpm --filter @miden-sdk/miden-sdk run check:asset-types
-      - name: Check method classification
-        run: pnpm --filter @miden-sdk/miden-sdk run check:method-classification
-
-  # Reuses the WASM dist artifact from build-web-client-dist-folder rather
-  # than rebuilding WASM (which the standalone web-docs-check.yml previously
-  # did at ~9 min cost on every PR push). The actual docs-check work is
-  # < 30 s once the dist is downloaded; the slow part was the WASM rebuild.
-  docs-check:
-    name: Check that web client documentation is up-to-date
-    runs-on: ubuntu-24.04
-    needs: [changes, build-web-client-dist-folder]
-    if: ${{ !inputs.release && needs.changes.outputs.non_docs == 'true' }}
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Check for bypass label
-        if: github.event_name == 'pull_request'
-        id: bypass
-        uses: actions/github-script@v6
-        with:
-          script: |
-            const labels = context.payload.pull_request.labels.map(l => l.name);
-            core.setOutput('skip', labels.includes('bypass-sdk-version-bump'));
-      - name: Fetch web client dist
-        if: github.event_name == 'push' || steps.bypass.outputs.skip != 'true'
-        uses: actions/download-artifact@v4
-        with:
-          name: web-client-artifacts
-          path: ./crates/web-client/dist
-      - name: Install pnpm
-        if: github.event_name == 'push' || steps.bypass.outputs.skip != 'true'
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Setup Node.js
-        if: github.event_name == 'push' || steps.bypass.outputs.skip != 'true'
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'pnpm'
-      - name: Install Dependencies
-        if: github.event_name == 'push' || steps.bypass.outputs.skip != 'true'
-        run: pnpm install --no-frozen-lockfile
-      - name: Generate Documentation
-        if: github.event_name == 'push' || steps.bypass.outputs.skip != 'true'
-        run: pnpm --filter @miden-sdk/miden-sdk run typedoc
-      - name: Verify Documentation is Up-to-date
-        if: github.event_name == 'push' || steps.bypass.outputs.skip != 'true'
-        run: git diff --exit-code docs/typedoc/web-client
-
-  test-typescript:
-    # `make test` is step 2 of CONTRIBUTING.md and the one command every
-    # contributor runs, but no job ran it. The suites it covers that the
-    # targeted jobs below do not - telemetry and wallet-adapter - were therefore
-    # gated by nothing, and did go red on main unnoticed. It needs no Rust
-    # toolchain and no built dist, so it does not wait on the WASM build.
-    name: TypeScript unit suites
-    runs-on: ubuntu-24.04
-    needs: [changes]
-    if: ${{ !inputs.release && needs.changes.outputs.non_docs == 'true' }}
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: 'pnpm'
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-      # Before running them, assert the aggregate actually covers every suite:
-      # vitest reports nothing for a project it was never told about, so an
-      # unlisted package's tests vanish silently and this job stays green.
-      - name: Check every vitest project is run by something
-        run: node scripts/check-vitest-projects.mjs
-      - name: Run the TypeScript unit suites
-        run: make test
-
-  test-react-sdk:
-    name: React SDK tests
-    runs-on: ubuntu-24.04
-    needs: [changes, build-web-client-dist-folder]
-    if: ${{ !inputs.release && needs.changes.outputs.non_docs == 'true' }}
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Fetch web client dist
-        uses: actions/download-artifact@v4
-        with:
-          name: web-client-artifacts
-          path: ./crates/web-client/dist
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: 'pnpm'
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-      - name: Run unit tests with coverage
-        run: make test-react-sdk
-      - name: Upload coverage report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-react-sdk
-          path: packages/react-sdk/coverage
-
-  # React 18 regression guard for @miden-sdk/react.
-  #
-  # The package promises `react: ">=18.0.0"` to consumers, but its own
-  # devDependencies pin React 19, so `test-react-sdk` above exercises 19 and
-  # nothing else. Until the React 19 migration the suite ran on 18.3.1, and
-  # that run was the only thing keeping the 18 half of the peer range honest;
-  # afterwards nothing tested 18 at all. A peer range nothing exercises can't
-  # break loudly — it breaks quietly, in a consumer's app, at a version we
-  # published as supported.
-  #
-  # Why a separate job rather than a matrix on `test-react-sdk`: that job
-  # uploads `coverage-react-sdk`, which `coverage-badge` downloads by name,
-  # and upload-artifact@v4 rejects two matrix legs writing the same artifact
-  # name. A matrix would drag the badge pipeline into a change that buys no
-  # extra test signal. Two jobs also fail independently, so a red here reads
-  # unambiguously as "React 18 broke", not "the React SDK tests broke".
-  #
-  # Why pnpm `overrides` in the ROOT package.json rather than a scoped
-  # `pnpm --filter @miden-sdk/react add -D react@18`: the scoped install is
-  # the obvious move and the untrustworthy one — it edits one manifest while
-  # leaving every other requester in the workspace free to resolve 19, and a
-  # peer-resolved or deduped 19 reaching vitest would turn this job into a
-  # green light that re-tested nothing. A root override is applied at
-  # resolution time to every requester, so `react` resolves to one version
-  # workspace-wide no matter who asked for it. The edit is runner-local and
-  # never committed — same shape as ./.github/actions/inject-linked-client-pr
-  # rewriting deps in place.
-  #
-  # 18.3.1 is the terminal React 18 release, so pinning it exactly is both the
-  # top of the 18.x range and reproducible. The @types are ranged inside 18.x
-  # because they get patched often and the declarations are half the point of
-  # the job (`useRef<string>()` compiles under @types/react 18 and not 19 —
-  # that class of divergence is invisible to a runtime-only check).
-  test-react-sdk-react18:
-    name: React SDK tests (React 18)
-    runs-on: ubuntu-24.04
-    needs: [changes, build-web-client-dist-folder]
-    if: ${{ !inputs.release && needs.changes.outputs.non_docs == 'true' }}
-    env:
-      REACT_18: 18.3.1
-      TYPES_REACT_18: ^18.3.0
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      # vitest aliases @miden-sdk/miden-sdk to a mock and doesn't need the
-      # dist, but `tsc --noEmit` resolves the SDK's generated .d.ts files.
-      - name: Fetch web client dist
-        uses: actions/download-artifact@v4
-        with:
-          name: web-client-artifacts
-          path: ./crates/web-client/dist
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          # Keyed on the committed lockfile, i.e. computed before the override
-          # rewrites anything. That's fine: a pnpm store cache is additive, so
-          # the extra React 18 tarballs this job fetches only ever make the
-          # restored store a superset for whoever hits the key next.
-          cache: 'pnpm'
-      - name: Pin the workspace to React 18
-        run: |
-          pnpm pkg set \
-            "pnpm.overrides.react=${REACT_18}" \
-            "pnpm.overrides.react-dom=${REACT_18}" \
-            "pnpm.overrides.@types/react=${TYPES_REACT_18}" \
-            "pnpm.overrides.@types/react-dom=${TYPES_REACT_18}"
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-      # Load-bearing, not decoration. If the override silently fails to apply,
-      # every step below still passes — against React 19 — and this job turns
-      # into a second, slower copy of test-react-sdk wearing a React 18 name.
-      # Resolve from packages/react-sdk so the assertion is about what vitest
-      # and tsc actually load, not about what a manifest claims.
-      - name: Verify React 18 is what actually got installed
-        run: |
-          node -e '
-            const path = require("path");
-            const from = { paths: [path.resolve("packages/react-sdk")] };
-            let bad = 0;
-            for (const p of ["react", "react-dom", "@types/react", "@types/react-dom"]) {
-              const v = require(require.resolve(p + "/package.json", from)).version;
-              const ok = v.split(".")[0] === "18";
-              console.log((ok ? "ok   " : "FAIL ") + p + " = " + v);
-              if (!ok) bad++;
-            }
-            if (bad > 0) {
-              console.error("::error::React 18 override did not take effect for packages/react-sdk; this job would have silently re-tested the version test-react-sdk already covers.");
-              process.exit(1);
-            }
-          '
-      - name: Run typecheck against React 18 type declarations
-        run: pnpm --filter @miden-sdk/react run typecheck
-      # test:unit, not test:coverage. The thresholds and the badge artifact
-      # belong to test-react-sdk; instrumenting a second time would double the
-      # runtime and collide on the artifact name for no additional signal.
-      - name: Run unit tests
-        run: pnpm --filter @miden-sdk/react run test:unit
-
-  test-idxdb-store:
-    name: idxdb-store unit tests
-    runs-on: ubuntu-24.04
-    needs: [changes]
-    if: ${{ !inputs.release && needs.changes.outputs.non_docs == 'true' }}
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: 'pnpm'
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-      - name: Run unit tests with coverage
-        run: make test-idxdb-store
-      - name: Upload coverage report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-idxdb-store
-          path: crates/idxdb-store/src/coverage
-
-  test-vite-plugin:
-    name: vite-plugin unit tests
-    runs-on: ubuntu-24.04
-    needs: [changes]
-    if: ${{ !inputs.release && needs.changes.outputs.non_docs == 'true' }}
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: 'pnpm'
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-      - name: Run unit tests with coverage
-        run: make test-vite-plugin
-      - name: Upload coverage report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-vite-plugin
-          path: packages/vite-plugin/coverage
-
-  test-vite-plugin-compatibility:
-    name: vite-plugin consumer (Vite ${{ matrix.vite }})
-    runs-on: ubuntu-24.04
-    needs: [changes]
-    if: inputs.release || needs.changes.outputs.vite_compatibility == 'true'
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        vite: ['5.4.21', '6.4.3', '7.3.8', '8.4.0']
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: 'pnpm'
-      - name: Install plugin build dependencies
-        run: pnpm --filter @miden-sdk/vite-plugin install --frozen-lockfile
-      - name: Build the candidate plugin
-        run: pnpm run build:vite-plugin
-      - name: Check the packed plugin in an isolated app
-        env:
-          VITE_VERSION: ${{ matrix.vite }}
-        run: bash packages/vite-plugin/test/consumer/compatibility.sh "$VITE_VERSION"
-
-  test-linked-client-scripts:
-    name: linked client script unit tests
-    if: ${{ !inputs.release }}
-    runs-on: ubuntu-24.04
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-      - name: Run linked dependency regressions
-        run: node --test scripts/linked-client-pr.test.cjs scripts/test-node.test.cjs
-
-  test-bench-scripts:
-    name: benchmark script unit tests
-    if: ${{ !inputs.release }}
-    runs-on: ubuntu-24.04
-    needs: [changes]
-    # No `if:` on `non_docs`. These tests cover the renderer that runs in the
-    # TRUSTED half of the benchmark pipeline, holding a write token over
-    # fork-controlled JSON, and they were previously reachable only from a step
-    # inside bench.yml — an informational job with its own `paths-ignore` that
-    # never blocks a merge. A break in the sanitizer or the verdict logic could
-    # merge freely. Cheap enough (node --test, no build) to run unconditionally.
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-      - name: Run benchmark script unit tests
-        run: make test-bench-scripts
-
-  lint-bench-workflows:
-    name: benchmark workflow lint
-    if: ${{ !inputs.release }}
-    runs-on: ubuntu-24.04
-    needs: [changes]
-    # Also unconditional, and for the same reason as the job above: much of the
-    # benchmark bot's correctness lives in workflow expressions, where a typo in
-    # an `if:` disables a job silently rather than failing loudly, and one of
-    # those jobs holds a write token over fork-controlled input.
-    #
-    # actionlint is not in taiki-e/install-action's tool list, so it is pinned by
-    # version AND sha256 rather than installed through an action. Keep the version
-    # in step with the `lint-bench-workflows` target in the Makefile.
-    env:
-      ACTIONLINT_VERSION: "1.7.12"
-      ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Install actionlint
-        run: |
-          set -euo pipefail
-          tar="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          curl -sSfL --retry 3 -o "$tar" \
-            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${tar}"
-          echo "${ACTIONLINT_SHA256}  ${tar}" | sha256sum -c -
-          tar -xzf "$tar" actionlint
-          install -m 0755 actionlint /usr/local/bin/actionlint
-          actionlint --version
-      - name: Lint the benchmark workflows
-        run: make lint-bench-workflows
-
-  test-web-client-unit:
-    name: web-client unit tests
-    runs-on: ubuntu-24.04
-    needs: [changes]
-    if: ${{ !inputs.release && needs.changes.outputs.non_docs == 'true' }}
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: 'pnpm'
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-      - name: Run unit tests with coverage
-        run: make test-web-client-unit
-      - name: Upload coverage report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-web-client
-          path: crates/web-client/coverage
-
-  test-react-sdk-integration:
-    name: React SDK integration tests
-    runs-on: ubuntu-24.04
-    needs: [changes, build-web-client-dist-folder]
-    if: needs.changes.outputs.non_docs == 'true'
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Fetch web client dist
-        uses: actions/download-artifact@v4
-        with:
-          name: web-client-artifacts
-          path: ./crates/web-client/dist
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ inputs.release && '24' || '20' }}
-          cache: 'pnpm'
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-      - name: Install Playwright browsers
-        run: pnpm --filter @miden-sdk/react exec playwright install --with-deps
-      - name: Run Playwright tests
-        if: ${{ !inputs.release }}
-        run: pnpm --filter @miden-sdk/react run test:integration
-      - name: Run React release integration tests
-        if: inputs.release
-        env:
-          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/react-test-results.json
-        run: |
-          pnpm --filter @miden-sdk/react run test:integration --reporter=line,json
-          jq -e '.stats.expected > 0' "$PLAYWRIGHT_JSON_OUTPUT_FILE"
-
-  build-react-sdk:
-    name: Build React SDK
-    runs-on: ubuntu-24.04
-    needs: [changes, build-web-client-dist-folder]
-    if: ${{ !inputs.release && needs.changes.outputs.non_docs == 'true' }}
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Fetch web client dist
-        uses: actions/download-artifact@v4
-        with:
-          name: web-client-artifacts
-          path: ./crates/web-client/dist
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: 'pnpm'
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-      - name: Build React SDK
-        run: pnpm --filter @miden-sdk/react run build
-
-  # Build test infrastructure from rust-sdk. Its
-  # scripts/start-test-node.sh cargo-installs the standalone node executables
-  # (miden-validator, miden-node, miden-ntx-builder, miden-remote-prover) at
-  # the node rev pinned in its Cargo.lock, and builds the gen-genesis fixture
-  # generator from its test-node-genesis crate. This job pre-builds both
-  # pieces so the consumer jobs only download and start them.
-  # The published pin above tracks Cargo.lock. A PR that builds against an
-  # unreleased client via `Client PR:` must start the node from that same
-  # commit, or the block's protocol-config commitment is not the one the
-  # client stored.
-  resolve-client-ref:
-    name: Resolve test node ref
-    runs-on: ubuntu-24.04
-    outputs:
-      ref: ${{ steps.out.outputs.ref }}
-    steps:
-      - *update-ca-certificates
-      - id: out
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ !inputs.release && github.event.pull_request.number || '' }}
-          FALLBACK: ${{ env.MIDEN_CLIENT_REF }}
-        run: |
-          set -euo pipefail
-          ref="$FALLBACK"
-          if [ -n "${PR_NUMBER:-}" ]; then
-            body=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.body // ""')
-            marker=$(printf '%s\n' "$body" | grep -ioE '^[[:space:]]*Client PR:[[:space:]]*([0-9a-zA-Z._-]+/[0-9a-zA-Z._-]+)?#[0-9]+' | head -1 || true)
-            if [ -n "$marker" ]; then
-              repo=$(printf '%s\n' "$marker" | grep -oE '[0-9a-zA-Z._-]+/[0-9a-zA-Z._-]+' | head -1 || true)
-              repo=${repo:-0xMiden/rust-sdk}
-              num=$(printf '%s\n' "$marker" | grep -oE '[0-9]+$')
-              ref=$(gh api "repos/${repo}/pulls/${num}" --jq '.head.sha')
-              echo "linked client ${repo}#${num} -> ${ref}"
-            fi
-          fi
-          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
-          echo "test node rust-sdk ref: ${ref}"
-
   build-test-node:
     name: Build test node
-    runs-on: warp-ubuntu-latest-x64-8x
-    needs: [changes, resolve-client-ref]
-    if: needs.changes.outputs.non_docs == 'true'
-    env:
-      MIDEN_CLIENT_REF: ${{ needs.resolve-client-ref.outputs.ref }}
+    runs-on: coldtea-boba
     steps:
       - *update-ca-certificates
       - uses: actions/checkout@v6
@@ -1060,11 +291,10 @@ jobs:
     # process. Mirrors the equivalent job that lived on miden-client `next`
     # before the split.
     name: Web client tests (Node.js)
-    runs-on: warp-ubuntu-latest-x64-8x
-    needs: [build-test-node, resolve-client-ref]
+    runs-on: coldtea-boba
+    needs: [build-test-node]
     env:
       SCCACHE_GHA_ENABLED: "true"
-      MIDEN_CLIENT_REF: ${{ needs.resolve-client-ref.outputs.ref }}
     steps:
       - *update-ca-certificates
       - uses: actions/checkout@v6
@@ -1106,11 +336,11 @@ jobs:
             echo "RUSTC_WRAPPER=$SCCACHE_PATH" >> "$GITHUB_ENV"
           fi
       - name: Add Rust Cache
-        uses: WarpBuilds/rust-cache@9d0cc3090d9c87de74ea67617b246e978735b1a1 # v2.9.1
+        uses: Swatinem/rust-cache@v2
         with:
           shared-key: rust-nodejs
           prefix-key: ${{ env.RUST_CACHE_KEY }}
-          save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next') }}
+          save-if: ${{ github.ref == 'refs/heads/boba' }}
       - name: Install pnpm
         uses: pnpm/action-setup@v3
         with:
@@ -1191,13 +421,18 @@ jobs:
         run: make test-web-client-rpc RUST_TEST_PROFILE=release
       - name: Install Playwright (chromium not required, but install pulls deps)
         run: pnpm --filter @miden-sdk/miden-sdk run test:install:ci
-      - name: Run nodejs Playwright project
+      - name: Run nodejs Playwright project on Boba
         env:
           SKIP_WEB_SERVER: "1"
-        run: pnpm --filter @miden-sdk/miden-sdk exec playwright test --project=nodejs --workers=1
-      - name: Require passing Node.js tests
-        if: inputs.release
-        run: jq -e '.stats.expected > 0' crates/web-client/playwright-report/results.json
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: crates/web-client
+          project: nodejs
+          playwright-args: --workers=1
+          turbo: ${{ inputs.turbo }}
+          fail-fast: false
+          timeout-minutes: 120
+          check-name: Boba (nodejs)
       - name: Stop test node
         if: always()
         run: ./scripts/stop-test-node.sh
@@ -1206,29 +441,24 @@ jobs:
         run: sccache --show-stats || true
 
   integration-tests-web-client:
-    # Manually balanced shards via Playwright projects defined in
-    # crates/web-client/playwright.config.ts. The previous N=7
-    # alphabetical `--shard=N/M` had a 20× variance between fastest and
-    # slowest shards (2 min vs 41 min); see the playwright config comment
-    # for the rationale and the per-shard file lists.
-    name: Integration tests (${{ matrix.project }}${{ matrix.shard && format(' {0}/3', matrix.shard) || '' }})
-    runs-on: warp-ubuntu-latest-x64-8x
-    needs: [changes, build-web-client-dist-folder, build-test-node, resolve-client-ref]
-    env:
-      MIDEN_CLIENT_REF: ${{ needs.resolve-client-ref.outputs.ref }}
-    if: needs.changes.outputs.non_docs == 'true'
+    # Upstream runs one job per project on a push (ci-shard-1 to 4, the
+    # allowlist shard, webkit). On Boba one job runs every project that
+    # shares a test node configuration and Boba spreads it: the node's
+    # ports are fixed, so the allowlist node and webkit's 15s block node
+    # each need their own job.
+    name: Integration tests (${{ matrix.project }})
+    runs-on: coldtea-boba
+    needs: [build-web-client-dist-folder, build-test-node]
     strategy:
       fail-fast: false
       matrix:
-        project: >-
-          ${{ fromJSON(inputs.release
-            && '["ci-shard-account-allowlist"]'
-            || '["ci-shard-1-tx-flows","ci-shard-2-sync-and-state","ci-shard-3-accounts-and-keys","ci-shard-4-compile-and-misc","ci-shard-account-allowlist"]') }}
-        include: >-
-          ${{ fromJSON(inputs.release
-            && '[{"project":"chromium","shard":1},{"project":"chromium","shard":2},{"project":"chromium","shard":3},{"project":"webkit","shard":1},{"project":"webkit","shard":2},{"project":"webkit","shard":3}]'
-            || ((github.event_name == 'push' || needs.changes.outputs.release_wasm == 'true')
-            && '[{"project":"webkit"}]' || '[]')) }}
+        include:
+          - project: ci-shard-1-to-4
+            playwright-args: --project=ci-shard-1-tx-flows --project=ci-shard-2-sync-and-state --project=ci-shard-3-accounts-and-keys --project=ci-shard-4-compile-and-misc
+          - project: ci-shard-account-allowlist
+            playwright-args: --project=ci-shard-account-allowlist
+          - project: webkit
+            playwright-args: --project=webkit
     steps:
       - *update-ca-certificates
       - uses: actions/checkout@v6
@@ -1306,22 +536,15 @@ jobs:
       - name: Install Playwright WebKit
         if: matrix.project == 'webkit'
         run: pnpm --filter @miden-sdk/miden-sdk exec playwright install --with-deps webkit
-      - name: Run web client tests
-        env:
-          PLAYWRIGHT_PROJECT: ${{ matrix.project }}
-          PLAYWRIGHT_SHARD: ${{ matrix.shard }}
-        run: |
-          args=(--project="$PLAYWRIGHT_PROJECT")
-          if [[ -n "$PLAYWRIGHT_SHARD" ]]; then
-            args+=(--shard="$PLAYWRIGHT_SHARD/3")
-          fi
-          pnpm --filter @miden-sdk/miden-sdk run test:ci "${args[@]}"
-      - name: Require passing browser tests
-        if: inputs.release || matrix.project == 'webkit'
-        run: >-
-          jq -e 'any(.suites[] | recurse(.suites[]?) | .specs[]? | .tests[]?;
-          .expectedStatus == "passed" and any(.results[]; .status == "passed"))'
-          crates/web-client/playwright-report/results.json
+      - name: Run web client tests on Boba
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: crates/web-client
+          playwright-args: ${{ matrix.playwright-args }}
+          turbo: ${{ inputs.turbo }}
+          fail-fast: false
+          timeout-minutes: 120
+          check-name: Boba (${{ matrix.project }})
       # A network transaction that the builder declines is not an error anywhere the test can
       # see: the note simply stays unconsumed. Its own log is the only place that says why.
       - name: Dump node logs on failure
@@ -1341,298 +564,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-report-${{ matrix.project }}${{ matrix.shard && format('_{0}', matrix.shard) || '' }}
+          name: playwright-report-${{ matrix.project }}
           path: crates/web-client/playwright-report/results.json
           if-no-files-found: ignore
       - name: Stop test node
         if: always()
         run: ./scripts/stop-test-node.sh
-
-  integration-tests-remote-prover-web-client:
-    name: Integration tests for remote prover
-    runs-on: warp-ubuntu-latest-x64-8x
-    needs: [changes, build-web-client-dist-folder, build-test-node, resolve-client-ref]
-    env:
-      MIDEN_CLIENT_REF: ${{ needs.resolve-client-ref.outputs.ref }}
-    # Remote prover tests are slow (~14 min) and rarely affected by typical PR
-    # changes. Skip on PRs unless explicitly opted in via the
-    # 'run-remote-prover' label; always run on push to main/next.
-    # Also gated on `non_docs` so docs-only changes never trigger this.
-    if: |
-      needs.changes.outputs.non_docs == 'true' && (
-        inputs.release || github.event_name == 'push' ||
-        contains(github.event.pull_request.labels.*.name, 'run-remote-prover')
-      )
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      - name: Cleanup large tools for build space
-        uses: ./.github/actions/cleanup-runner
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ inputs.release && '24' || '20' }}
-          cache: 'pnpm'
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-
-      - name: Fetch dist folder
-        uses: actions/download-artifact@v4
-        with:
-          name: web-client-artifacts
-          path: ./crates/web-client/dist
-
-      - name: Configure setuid sandbox
-        run: . ./scripts/configure-sandbox.sh
-      - name: Download test node binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: test-node-artifact
-          path: target/test-node/install
-      - name: Download gen-genesis binary
-        uses: actions/download-artifact@v4
-        with:
-          name: gen-genesis-artifact
-          path: genesis-target/release
-      - name: Restore test node permissions
-        run: chmod +x target/test-node/install/bin/* genesis-target/release/gen-genesis
-      - name: Start test node
-        # start-test-node.sh launches the tx prover (miden-remote-prover on
-        # 50051) along with the validator, sequencer and ntx-builder, so no
-        # separate prover build or start step is needed.
-        env:
-          MIDEN_GEN_GENESIS_BIN: ${{ github.workspace }}/genesis-target/release/gen-genesis
-          MIDEN_TEST_NODE_PREBUILT: "1"
-        run: |
-          ./scripts/start-test-node.sh --background
-      # Since 0.17 the fee asset lives in the protocol configuration rather than
-      # the block header, so a client is told which faucet issues it instead of
-      # reading it off a block. Each genesis mints a fresh one, so it is read
-      # from the bootstrap log rather than pinned.
-      - name: Export the node's native fee faucet and funder wallets
-        run: |
-          ID=$(sed -n 's/^Native faucet account id: //p' \
-            target/test-node/data/logs/bootstrap.log | tail -1)
-          [ -n "$ID" ] || { echo "::error::native faucet id not found in bootstrap.log"; exit 1; }
-          echo "TEST_MIDEN_FEE_FAUCET_ID=$ID" >> "$GITHUB_ENV"
-          echo "native fee faucet: $ID"
-          if [ -d target/test-node/data/funders ]; then
-            echo "TEST_MIDEN_FUNDER_ACCOUNTS_DIR=${{ github.workspace }}/target/test-node/data/funders" >> "$GITHUB_ENV"
-          fi
-      # See integration-tests-web-client for rationale on splitting the
-      # Playwright install from the test invocation.
-      - name: Install Playwright browsers
-        run: pnpm --filter @miden-sdk/miden-sdk run test:install
-      - name: Run remote prover tests
-        run: pnpm --filter @miden-sdk/miden-sdk run test:ci:remote_prover
-      - name: Require passing remote prover tests
-        if: inputs.release
-        run: jq -e '.stats.expected > 0' crates/web-client/playwright-report/results.json
-      - name: Stop test node
-        if: always()
-        run: ./scripts/stop-test-node.sh
-
-  # The adopted packages (adapter/*, para/*, turnkey/*) are pnpm workspace
-  # members that, until this job existed, nothing in CI ever compiled:
-  # build.yml's build-wasm builds the Rust client, the jobs above run vitest,
-  # lint.yml runs eslint, and check-publish.yml's publint/attw gates are filtered to
-  # three packages. The first `tsc` over an adopted package therefore ran inside
-  # publish-web-sdk.yml at *release* time — on a tag, after sibling packages had
-  # already been pushed to npm. v0.16.0-rc.5 lost 5 of 11 packages that way, to
-  # type errors that had been sitting on `next` for days.
-  #
-  # This job is that missing compile, moved to where it is cheap to fix. It runs
-  # the same `pnpm --filter <pkg> run build` the release runs, driven by the same
-  # scripts/publish-manifest.json, in the same topological `level` order — so a
-  # green run here is evidence about the release, not a proxy for it.
-  #
-  # It lives in Test rather than Build because it needs crates/web-client/dist, and
-  # this workflow is where that dist is built and uploaded. It previously sat in
-  # Build with the dist faked from the published npm tarball to keep it off the
-  # WASM build's critical path — but that build runs here on every PR regardless,
-  # so the arrangement bought latency rather than compute, and paid for it by
-  # typechecking these packages against a client that was not the one in the tree.
-  # Any PR adding client API failed here for a reason that was not its own.
-  build-adopted-packages:
-    name: Build adopted packages
-    needs: [changes, build-web-client-dist-folder]
-    # Gated like every other job in this workflow.
-    if: ${{ !inputs.release && needs.changes.outputs.non_docs == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - *update-ca-certificates
-      - uses: actions/checkout@v6
-      # The adopted packages need `@miden-sdk/miden-sdk` only for its *types*, which
-      # resolve to crates/web-client/dist. Take that dist from the artifact this
-      # workflow already builds rather than from the published npm tarball. The tree
-      # is routinely ahead of the published client at the same version number — any
-      # PR that adds client API is — and a hydrated dist then typechecks these
-      # packages against a client that is not the one they ship with, which reads as
-      # a defect in the package. `pnpm run hydrate:web-client` still exists for local
-      # work, where paying for a WASM build to typecheck TypeScript is the wrong trade.
-      - name: Fetch web client dist
-        uses: actions/download-artifact@v4
-        with:
-          name: web-client-artifacts
-          path: ./crates/web-client/dist
-      - name: Install pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: 'pnpm'
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-
-      # `@miden-sdk/react` is a workspace dep of the adapter/para/turnkey React
-      # packages and its `types` field points at dist/index.d.ts, so its dist has
-      # to exist before they can typecheck against it. This is the same ordering
-      # the release relies on — react-sdk is published before the adopted
-      # packages — made explicit.
-      - name: Build @miden-sdk/react
-        run: pnpm run build:react-sdk
-
-      # Every `typecheck` script in the workspace, run here rather than in the
-      # TypeScript unit suites job because most of them resolve
-      # `@miden-sdk/miden-sdk` types out of crates/web-client/dist - which only
-      # this job has. pnpm skips projects without the script, so this needs no
-      # list. It covers the adapter packages whose build config excludes tests
-      # from emit (vitest transpiles through esbuild and checks nothing), and
-      # the telemetry, create and vite-plugin scripts that no job ran before.
-      - name: Type-check every package
-        run: pnpm -r run typecheck
-
-      # Manifest-driven: scripts/publish-manifest.json is the only list. Adding a
-      # package there with "build": true brings it under this job automatically.
-      # The script validates the manifest against the real pnpm workspace first,
-      # because `pnpm --filter` exits 0 both for a name that matches no package
-      # and for a package with no `build` script — either would leave this job
-      # green while building nothing.
-      #
-      # It then asserts each package actually emitted the files its package.json
-      # `exports`/`main`/`types`/`bin` promise. `copyfiles` exits 0 when its glob
-      # matches nothing, which is how packages/adapter/all shipped rc.5 with a
-      # dead "./styles.css" export through a build where every command returned
-      # 0 — an exit-code gate cannot see that, so we check the contract instead.
-      - name: Build adopted packages (manifest level order)
-        run: ./scripts/build-adopted-packages.sh
-
-      # publint over the same manifest list. Until this step, the root
-      # `check:publint` / `check:attw` scripts were filtered to exactly three
-      # packages (@miden-sdk/miden-sdk, @miden-sdk/react, @miden-sdk/vite-plugin),
-      # so eleven published packages had no package-shape gate at all — and two
-      # of them shipped defects in v0.16.0-rc.5 that publint reports in under a
-      # second.
-      #
-      # It lives here rather than in check-publish.yml for two reasons. First,
-      # check-publish.yml carries a workflow-level `paths-ignore` — the exact
-      # pattern the `changes` preflight at the top of this file exists to avoid,
-      # because a required check that never runs on a docs-only PR sits in
-      # "Expected" forever and blocks the merge. Second, check-publish.yml gates
-      # everything behind a full Rust/WASM build on a warp 8x runner, and these
-      # packages need no Rust at all — they need their own dist/, which the step
-      # above just produced. Linting a package.json here reuses that build
-      # instead of paying for a WASM toolchain to do it.
-      #
-      # It runs at publint's default level, which fails on errors only. `--strict`
-      # promotes warnings to errors as well, and is deliberately NOT on yet: it is
-      # red today for 3 of the 11, and every one of those is a real defect to fix
-      # in the package rather than a threshold to argue with —
-      # @miden-sdk/miden-wallet-adapter-base (12 messages), -miden (6) and
-      # -reactui (14), all the same shape: ESM emitted into `.js` files in a
-      # package with no `"type"` field, so Node reads them as CommonJS.
-      #
-      # Those three also declare no `main` and no `exports`, only `module` —
-      # which Node consults for neither `require` nor `import`. On Node 20 and 22
-      # alike `require('@miden-sdk/miden-wallet-adapter-base')` is
-      # MODULE_NOT_FOUND and `import` of it is ERR_MODULE_NOT_FOUND; they are
-      # reachable from bundlers only. That is not hypothetical, it already breaks
-      # a sibling: @miden-sdk/miden-wallet-adapter-react is itself clean, and
-      # loading it under Node dies on `Cannot find package
-      # '@miden-sdk/miden-wallet-adapter-base'` reached from dist/WalletProvider.js.
-      # The repair is the shape adapter/react now has — `"type": "module"`, an
-      # `exports` map, `"files": ["dist"]` — and `--strict` belongs in
-      # check:publint:adopted in the same change that lands it.
-      - name: publint (adopted packages)
-        run: pnpm run check:publint:adopted
-
-      # attw (arethetypeswrong) BLOCKS. It shipped report-only for exactly one
-      # cycle, carrying a list of the five package-shape defects it found on day
-      # one and the instruction to delete `continue-on-error` once that list was
-      # empty. The list is empty, so the escape hatch is gone.
-      #
-      # Four of the five were repaired in the packages. @miden-sdk/para,
-      # @miden-sdk/turnkey and @miden-sdk/turnkey-react now declare `types`
-      # *inside* each of the `import`/`require` conditions and emit a matching
-      # .d.ts per module format, instead of pointing both conditions at one
-      # CommonJS declaration — that was the FalseCJS. @miden-sdk/para-react ships
-      # a vite/package.json subpath shim so its "./vite" export also resolves
-      # under node10, which has no notion of `exports`. The fifth,
-      # @miden-sdk/miden-wallet-adapter-react, had its InternalResolutionError
-      # repaired for real: NodeNext in its tsconfig, so tsc emits (and validates)
-      # the explicit ".js" specifiers that Node's ESM loader and TypeScript's
-      # node16 resolver both require and that the old ESNext/node pair silently
-      # omitted. Its remaining CJSResolvesToESM is answered by the same esm-only
-      # profile packages/adapter/all already carried — see below for why that is
-      # a description of the package rather than a suppression of a defect.
-      # `pnpm run check:attw:adopted` reproduces the gate locally.
-      #
-      # The script skips packages that publish no type declarations at all (the
-      # create-* scaffolders are bin-only), decided from their package.json — not
-      # from a list — so attw is never asked a question it cannot answer. 9 of
-      # the 11 manifest packages are therefore actually checked.
-      #
-      # ---- The two .attw.json files, and why neither is a suppression ----
-      #
-      # Both set `"profile": "esm-only"`, which drops the node10 and node16-cjs
-      # resolutions. That profile is honest only for a package that genuinely
-      # ships no CommonJS, and both of these qualify: `"type": "module"`, an
-      # ESM-only dist, no CJS output anywhere in their build. The complaint it
-      # drops, CJSResolvesToESM, does not read "your types are wrong" — it reads
-      # "CommonJS consumers will need to use a dynamic import", which is a true
-      # and intended statement about an ESM-only package, and is the case attw
-      # documents this profile for.
-      #
-      #   packages/adapter/all/.attw.json additionally carries
-      #   `"excludeEntrypoints": ["styles.css"]`. That one is a tool blind spot
-      #   rather than a judgement call: attw resolves entry points as JS/TS
-      #   modules, so a stylesheet export reports NoResolution on all four
-      #   profiles however correct it is. The export is not going unchecked —
-      #   build-adopted-packages.sh's entry-point verification opens the tarball
-      #   and asserts dist/styles.css is really inside it, which is the check
-      #   that catches the dead "./styles.css" export rc.5 shipped.
-      #
-      #   packages/adapter/react/.attw.json has no exclusions. One note for
-      #   whoever edits that package's exports next: it reaches its ESM entry via
-      #   a `"default"` condition rather than `"import"`, so `require()` of it
-      #   resolves (to an ESM file) instead of failing cleanly at resolution the
-      #   way adapter/all's `import`-only export does. Changing `"default"` to
-      #   `"import"` would put the ESM-only intent in the package.json instead of
-      #   leaving it to the attw profile alone.
-      - name: attw (adopted packages)
-        run: pnpm run check:attw:adopted
-
-  release-e2e-result:
-    name: Require all release E2E jobs
-    if: always() && inputs.release
-    needs:
-      - build-web-client-dist-folder
-      - integration-tests-web-client
-      - integration-tests-remote-prover-web-client
-      - test-web-client-nodejs
-      - test-react-sdk-integration
-      - test-vite-plugin-compatibility
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Reject skipped or failed release jobs
-        env:
-          JOBS: ${{ toJSON(needs) }}
-        run: jq -e 'all(.[]; .result == "success")' <<< "$JOBS"
