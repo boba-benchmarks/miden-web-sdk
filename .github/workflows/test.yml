@@ -121,7 +121,7 @@ jobs:
     name: Build Web Client
     needs: [changes]
     if: needs.changes.outputs.non_docs == 'true'
-    runs-on: warp-ubuntu-latest-x64-8x
+    runs-on: coldtea-boba
     env:
       # Tell sccache-action to use the GitHub Actions cache backend. The
       # action sets RUSTC_WRAPPER=sccache as a step output on success — we
@@ -205,7 +205,7 @@ jobs:
         run: ./scripts/install-binaryen.sh
 
       - name: Add Rust Cache
-        uses: WarpBuilds/rust-cache@9d0cc3090d9c87de74ea67617b246e978735b1a1 # v2.9.1
+        uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ inputs.release && 'rust-wasm-release' || 'rust-wasm' }}
           prefix-key: ${{ env.RUST_CACHE_KEY }}
@@ -989,7 +989,7 @@ jobs:
 
   build-test-node:
     name: Build test node
-    runs-on: warp-ubuntu-latest-x64-8x
+    runs-on: coldtea-boba
     needs: [changes, resolve-client-ref]
     if: needs.changes.outputs.non_docs == 'true'
     env:
@@ -1060,7 +1060,7 @@ jobs:
     # process. Mirrors the equivalent job that lived on miden-client `next`
     # before the split.
     name: Web client tests (Node.js)
-    runs-on: warp-ubuntu-latest-x64-8x
+    runs-on: coldtea-boba
     needs: [build-test-node, resolve-client-ref]
     env:
       SCCACHE_GHA_ENABLED: "true"
@@ -1106,7 +1106,7 @@ jobs:
             echo "RUSTC_WRAPPER=$SCCACHE_PATH" >> "$GITHUB_ENV"
           fi
       - name: Add Rust Cache
-        uses: WarpBuilds/rust-cache@9d0cc3090d9c87de74ea67617b246e978735b1a1 # v2.9.1
+        uses: Swatinem/rust-cache@v2
         with:
           shared-key: rust-nodejs
           prefix-key: ${{ env.RUST_CACHE_KEY }}
@@ -1194,10 +1194,15 @@ jobs:
       - name: Run nodejs Playwright project
         env:
           SKIP_WEB_SERVER: "1"
-        run: pnpm --filter @miden-sdk/miden-sdk exec playwright test --project=nodejs --workers=1
-      - name: Require passing Node.js tests
-        if: inputs.release
-        run: jq -e '.stats.expected > 0' crates/web-client/playwright-report/results.json
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: crates/web-client
+          project: nodejs
+          playwright-args: --workers=1
+          turbo: true
+          fail-fast: false
+          timeout-minutes: 120
+          check-name: Boba (nodejs)
       - name: Stop test node
         if: always()
         run: ./scripts/stop-test-node.sh
@@ -1212,7 +1217,7 @@ jobs:
     # slowest shards (2 min vs 41 min); see the playwright config comment
     # for the rationale and the per-shard file lists.
     name: Integration tests (${{ matrix.project }}${{ matrix.shard && format(' {0}/3', matrix.shard) || '' }})
-    runs-on: warp-ubuntu-latest-x64-8x
+    runs-on: coldtea-boba
     needs: [changes, build-web-client-dist-folder, build-test-node, resolve-client-ref]
     env:
       MIDEN_CLIENT_REF: ${{ needs.resolve-client-ref.outputs.ref }}
@@ -1220,15 +1225,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: >-
-          ${{ fromJSON(inputs.release
-            && '["ci-shard-account-allowlist"]'
-            || '["ci-shard-1-tx-flows","ci-shard-2-sync-and-state","ci-shard-3-accounts-and-keys","ci-shard-4-compile-and-misc","ci-shard-account-allowlist"]') }}
-        include: >-
-          ${{ fromJSON(inputs.release
-            && '[{"project":"chromium","shard":1},{"project":"chromium","shard":2},{"project":"chromium","shard":3},{"project":"webkit","shard":1},{"project":"webkit","shard":2},{"project":"webkit","shard":3}]'
-            || ((github.event_name == 'push' || needs.changes.outputs.release_wasm == 'true')
-            && '[{"project":"webkit"}]' || '[]')) }}
+        include:
+          - project: ci-shard-1-to-4
+            playwright-args: --project=ci-shard-1-tx-flows --project=ci-shard-2-sync-and-state --project=ci-shard-3-accounts-and-keys --project=ci-shard-4-compile-and-misc
+          - project: ci-shard-account-allowlist
+            playwright-args: --project=ci-shard-account-allowlist
+          - project: webkit
+            playwright-args: --project=webkit
     steps:
       - *update-ca-certificates
       - uses: actions/checkout@v6
@@ -1306,22 +1309,15 @@ jobs:
       - name: Install Playwright WebKit
         if: matrix.project == 'webkit'
         run: pnpm --filter @miden-sdk/miden-sdk exec playwright install --with-deps webkit
-      - name: Run web client tests
-        env:
-          PLAYWRIGHT_PROJECT: ${{ matrix.project }}
-          PLAYWRIGHT_SHARD: ${{ matrix.shard }}
-        run: |
-          args=(--project="$PLAYWRIGHT_PROJECT")
-          if [[ -n "$PLAYWRIGHT_SHARD" ]]; then
-            args+=(--shard="$PLAYWRIGHT_SHARD/3")
-          fi
-          pnpm --filter @miden-sdk/miden-sdk run test:ci "${args[@]}"
-      - name: Require passing browser tests
-        if: inputs.release || matrix.project == 'webkit'
-        run: >-
-          jq -e 'any(.suites[] | recurse(.suites[]?) | .specs[]? | .tests[]?;
-          .expectedStatus == "passed" and any(.results[]; .status == "passed"))'
-          crates/web-client/playwright-report/results.json
+      - name: Run web client tests on Boba
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: crates/web-client
+          playwright-args: ${{ matrix.playwright-args }}
+          turbo: true
+          fail-fast: false
+          timeout-minutes: 120
+          check-name: Boba (${{ matrix.project }})
       # A network transaction that the builder declines is not an error anywhere the test can
       # see: the note simply stays unconsumed. Its own log is the only place that says why.
       - name: Dump node logs on failure
